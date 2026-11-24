@@ -7,7 +7,7 @@ from .models import (
     Buildings, Institutions, Departments, Designations, People,
     Documents, Subjects, Rooms, Labs, ClassCaptains, Routines,
     RoutineClasses, ExamRoutines, LabAssignments, Facilities,
-    FuturePlans, Notices, PriorityDocuments
+    FuturePlans, Notices, PriorityDocuments, UnansweredQuery
 )
 
 
@@ -147,3 +147,17 @@ class PriorityDocumentsAdmin(admin.ModelAdmin):
     readonly_fields = ('created_at', 'updated_at')
     date_hierarchy = 'created_at'
     ordering = ('priority_order', '-created_at')
+
+
+@admin.register(UnansweredQuery)
+class UnansweredQueryAdmin(admin.ModelAdmin):
+    list_display = ('query_id', 'user_query_short', 'query_source', 'status', 'created_at', 'answered_chunk_id')
+    list_filter = ('status', 'query_source', 'created_at')
+    search_fields = ('user_query', 'rewritten_query', 'answered_chunk_id')
+    readonly_fields = ('query_id', 'created_at', 'updated_at')
+    date_hierarchy = 'created_at'
+    ordering = ('-created_at',)
+
+    @admin.display(description='User Query')
+    def user_query_short(self, obj):
+        return obj.user_query[:80]

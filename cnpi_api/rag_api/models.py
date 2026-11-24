@@ -371,6 +371,57 @@ class Notices(models.Model):
         return self.title_bn[:50]
 
 
+class UnansweredQuery(models.Model):
+    """Stores queries for which the RAG system returned 'not_found'.
+
+    Status lifecycle:
+      pending  → query saved, no answer added yet
+      success  → admin answered it by adding a document via the admin panel
+    """
+
+    STATUS_PENDING = "pending"
+    STATUS_SUCCESS = "success"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_SUCCESS, "Success"),
+    ]
+
+    query_id = models.AutoField(primary_key=True)
+    user_query = models.TextField(help_text="Original user query that had no answer")
+    rewritten_query = models.TextField(
+        blank=True, null=True,
+        help_text="Rewritten/normalised query from the RAG pipeline"
+    )
+    query_source = models.CharField(
+        max_length=50, blank=True, null=True,
+        help_text="Source channel: web, telegram, whatsapp, etc."
+    )
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES,
+        default=STATUS_PENDING, db_index=True
+    )
+    answered_doc_id = models.IntegerField(
+        blank=True, null=True,
+        help_text="doc_id of the document added by admin to answer this query"
+    )
+    answered_chunk_id = models.CharField(
+        max_length=200, blank=True, null=True,
+        help_text="chunk_id of the document added by admin to answer this query"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = True
+        db_table = "unanswered_queries"
+        verbose_name = "Unanswered Query"
+        verbose_name_plural = "Unanswered Queries"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"[{self.status}] {self.user_query[:60]}"
+
+
 class PriorityDocuments(models.Model):
     priority_id = models.AutoField(primary_key=True)
     document = models.ForeignKey(Documents, models.CASCADE, db_column='doc_id')

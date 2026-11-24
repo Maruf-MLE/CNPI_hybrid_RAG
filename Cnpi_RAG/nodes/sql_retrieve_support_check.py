@@ -99,6 +99,20 @@ You may return "yes" ONLY when ALL three of these conditions are met:
 
 If the answer states that information is missing or absent, it fails conditions 1 and 2 -> return "no_support".
 
+============================================================
+OVERRIDE RULE: ANSWER SELF-REPORTS MISSING INFORMATION
+============================================================
+Before checking anything else, READ THE ANSWER carefully.
+If the answer contains ANY of these patterns (in Bengali or English):
+  - "উল্লেখ নেই" / "তথ্য নেই" / "পাওয়া যায়নি" / "উল্লেখ করা হয়নি"
+  - "no information" / "not mentioned" / "not found" / "does not mention"
+  - "information is not available" / "not available in the context"
+  - ANY phrase meaning "the information is absent/missing/unavailable"
+
+→ You MUST return "no_support" IMMEDIATELY.
+→ Do NOT return "yes" just because the answer is honest. An honest "not found" is still "no_support".
+→ This rule OVERRIDES everything else.
+
 FINAL RESTRICTION:
 Output ONLY one word: "no_support", "hallucination", or "yes".
 Do not provide explanations, reasoning, punctuation, or any additional text."""
@@ -216,43 +230,6 @@ def sql_retrieve_support_check_node(state: RAGState) -> Dict[str, Any]:
     # Guard 2: Missing context or answer
     if not context.strip() or not answer.strip():
         print("[sql_retrieve_support_check] Missing context or answer. Direct no_support.")
-        return {
-            "sql_retrieve": {
-                **sql_retrieve_state,
-                "supported": False,
-                "retry_count": MAX_RETRIES,
-            }
-        }
-
-    # Guard 3: Explicit missing-info detection in the answer
-    missing_info_indicators = [
-        "কোনো তথ্য উল্লেখ নেই",
-        "কোন তথ্য উল্লেখ নেই",
-        "তথ্য উল্লেখ নেই",
-        "কোনো তথ্য পাওয়া যায়নি",
-        "কোনো তথ্য পাওয়া যায়নি",
-        "কোন তথ্য পাওয়া যায়নি",
-        "কোন তথ্য পাওয়া যায়নি",
-        "তথ্য পাওয়া যায়নি",
-        "তথ্য পাওয়া যায়নি",
-        "কোনো তথ্য নেই",
-        "কোন তথ্য নেই",
-        "তথ্য খুঁজে পাওয়া যায়নি",
-        "তথ্য খুঁজে পাওয়া যায়নি",
-        "উল্লেখ করা হয়নি",
-        "উল্লেখ করা হয়নি",
-        "তথ্য পাওয়া সম্ভব হয়নি",
-        "তথ্য পাওয়া সম্ভব হয়নি",
-        "not mentioned",
-        "no information",
-        "not found in the provided",
-        "not available in the context",
-        "information is not available",
-        "does not mention",
-    ]
-    answer_lower = answer.lower()
-    if any(ind in answer_lower for ind in missing_info_indicators):
-        print("[sql_retrieve_support_check] Missing info indicator detected in answer. Direct fallback to no_support.")
         return {
             "sql_retrieve": {
                 **sql_retrieve_state,

@@ -256,9 +256,14 @@ def create_document(
     _auto_chunk_id = _is_notice or _is_priority
 
     new_chunk_id = (chunk_id or "").strip()
+
+    # Auto-generate chunk_id for any doc type when not provided
+    if not _auto_chunk_id and not new_chunk_id:
+        import uuid as _uuid
+        new_chunk_id = f"answer-{_uuid.uuid4().hex[:12]}"
+        logger.info(f"create_document: Auto-generated chunk_id: {new_chunk_id}")
+
     if not _auto_chunk_id:
-        if not new_chunk_id:
-            return {"error": "chunk_id is required."}
         if len(new_chunk_id) > 200:
             return {"error": "chunk_id must be at most 200 characters."}
 
@@ -982,6 +987,60 @@ def update_document(
         conn.rollback()
         logger.exception("update_document failed")
         return {"error": f"Database update failed: {exc}"}
+    finally:
+        conn.close()
+
+
+def delete_document(
+    *,
+    doc_id: int | str | None = None,
+    chunk_id: str | None = None,
+) -> dict[str, Any]:
+    """Delete a document row by doc_id or chunk_id.
+
+    Also removes any referencing row in priority_documents.
+    Returns {deleted: True, doc_id: ..., chunk_id: ...} or {error: ...}.
+    """
+    if not doc_id and not chunk_id:
+        return {"error": "Provide either doc_id or chunk_id."}
+
+    # Fetch existing document first
+    existing = get_document(doc_id=doc_id, chunk_id=chunk_id)
+    if existing is None:
+        return {"error": f"Document not found (doc_id={doc_id}, chunk_id={chunk_id})."}
+
+    actual_doc_id = existing.get("doc_id")
+    actual_chunk_id = existing.get("chunk_id")
+
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            # 1. Clean up any priority_documents referencing this doc_id
+            cur.execute(
+                "DELETE FROM public.priority_documents WHERE doc_id = %s;",
+                (actual_doc_id,),
+            )
+            # 2. Delete from documents table
+            cur.execute(
+                f"DELETE FROM {TABLE} WHERE doc_id = %s RETURNING doc_id, chunk_id;",
+                (actual_doc_id,),
+            )
+            returned = cur.fetchone()
+            conn.commit()
+
+        if not returned:
+            return {"error": "No row was deleted (it may have been deleted already)."}
+
+        logger.info(f"Deleted document: doc_id={returned[0]}, chunk_id={returned[1]}")
+        return {
+            "deleted": True,
+            "doc_id": returned[0],
+            "chunk_id": returned[1],
+        }
+    except Exception as exc:
+        conn.rollback()
+        logger.exception("delete_document failed")
+        return {"error": f"Database delete failed: {exc}"}
     finally:
         conn.close()
 

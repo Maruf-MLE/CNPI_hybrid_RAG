@@ -138,7 +138,11 @@ ALIAS_TABLE = [
     {
             "canonical": "VC",
             "aliases": ["Vice", "Vice principal","vc"]
-        }
+        },
+    {
+                "canonical": "CNPISS",
+                "aliases": ["সি.এন.পি.আই স্বেচ্ছাসেবী সংস্থা", "সিএনপিআই স্বেচ্ছাসেবী সংস্থা","CNPI স্বেচ্ছাসেবী সংস্থা","cnpi স্বেচ্ছাসেবী সংস্থা","cnpiss","cnpi seccasebi songstha","CNPI Voluntary Organization","CNPI voluntary organization","cnpi voluntary organization"]
+            }
 ]
 
 def normalize_entities(query: str, alias_table: list[dict]) -> str:

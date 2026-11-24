@@ -21,6 +21,7 @@ urlpatterns = [
     path("api/search/", views.search_view, name="admin-panel-search"),
     path("api/document/", views.document_view, name="admin-panel-document"),
     path("api/update/", views.update_view, name="admin-panel-update"),
+    path("api/delete/", views.delete_view, name="admin-panel-delete"),
     path("api/create/", views.create_view, name="admin-panel-create"),
     path("api/stats/", views.stats_view, name="admin-panel-stats"),
 
@@ -37,4 +38,9 @@ urlpatterns = [
     path("api/priority-docs/remove/", views.priority_docs_remove_view, name="admin-panel-priority-docs-remove"),
     path("api/priority-docs/update-order/", views.priority_docs_update_order_view, name="admin-panel-priority-docs-update-order"),
     path("api/priority-docs/stats/", views.priority_docs_stats_view, name="admin-panel-priority-docs-stats"),
+
+    # API — unanswered queries
+    path("api/unanswered-queries/", views.unanswered_queries_list_view, name="admin-panel-unanswered-queries-list"),
+    path("api/unanswered-queries/answer/", views.unanswered_queries_answer_view, name="admin-panel-unanswered-queries-answer"),
+    path("api/unanswered-queries/mark-success/", views.unanswered_queries_mark_success_view, name="admin-panel-unanswered-queries-mark-success"),
 ]

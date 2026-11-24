@@ -185,6 +185,45 @@ def update_view(request: HttpRequest) -> JsonResponse:
 
 
 # ---------------------------------------------------------------------------
+# API: delete
+# ---------------------------------------------------------------------------
+
+@csrf_exempt
+@api_view(["POST"])
+def delete_view(request: HttpRequest) -> JsonResponse:
+    """Delete a document row by doc_id or chunk_id.
+
+    JSON body:
+        {
+            "doc_id": 12,        // OR "chunk_id": "manual_cst_1"
+        }
+    """
+    data = _read_json_body(request)
+    if not data:
+        return _json_error("Expected a JSON body.")
+
+    doc_id = data.get("doc_id")
+    chunk_id = data.get("chunk_id")
+
+    if not doc_id and not chunk_id:
+        return _json_error("Provide either doc_id or chunk_id.")
+
+    try:
+        result = services.delete_document(
+            doc_id=doc_id,
+            chunk_id=chunk_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("delete_document failed")
+        return _json_error(f"Delete failed: {exc}", status=500)
+
+    if "error" in result:
+        return _json_error(result["error"])
+
+    return JsonResponse(result)
+
+
+# ---------------------------------------------------------------------------
 # API: create (add a brand-new document)
 # ---------------------------------------------------------------------------
 
@@ -1299,3 +1338,168 @@ def priority_docs_stats_view(request: HttpRequest) -> JsonResponse:
     except Exception as e:
         logger.exception("Error fetching priority documents stats")
         return _json_error(str(e), status=500)
+
+
+# ---------------------------------------------------------------------------
+# API: unanswered queries
+# ---------------------------------------------------------------------------
+
+@api_view(["GET"])
+def unanswered_queries_list_view(request: HttpRequest) -> JsonResponse:
+    """GET /admin-panel/api/unanswered-queries/
+
+    List unanswered queries with optional ?status=pending|success filter.
+    Returns newest first (max 200 rows).
+    """
+    from rag_api.models import UnansweredQuery  # noqa: WPS433
+
+    status_filter = request.GET.get("status", "").strip()
+    qs = UnansweredQuery.objects.all()
+    if status_filter in ("pending", "success"):
+        qs = qs.filter(status=status_filter)
+
+    rows = list(
+        qs.values(
+            "query_id", "user_query", "rewritten_query",
+            "query_source", "status", "answered_doc_id",
+            "answered_chunk_id", "created_at", "updated_at",
+        )[:200]
+    )
+
+    # Serialize datetime fields
+    for row in rows:
+        for k in ("created_at", "updated_at"):
+            if row.get(k) and hasattr(row[k], "isoformat"):
+                row[k] = row[k].isoformat()
+
+    return JsonResponse({"count": len(rows), "queries": rows})
+
+
+@csrf_exempt
+@api_view(["POST"])
+def unanswered_queries_answer_view(request: HttpRequest) -> JsonResponse:
+    """POST /admin-panel/api/unanswered-queries/answer/
+
+    Admin answers an unanswered query by adding a document.
+    The document is created via the existing create_document service.
+    On success the query's status is changed to 'success'.
+
+    JSON body:
+        {
+            "query_id": 5,               // required
+            "chunk_id": "...",           // required for doc creation
+            "content":  "...",           // required – the answer/document text
+            "doc_type": "general",       // optional
+            "topic":    "...",           // optional
+            "department": "CST",         // optional
+            "meta": {},                  // optional
+            "source_file": "admin_panel" // optional
+        }
+    """
+    from rag_api.models import UnansweredQuery  # noqa: WPS433
+
+    data = _read_json_body(request)
+    if not data:
+        return _json_error("Expected a JSON body.")
+
+    query_id = data.get("query_id")
+    if query_id is None:
+        return _json_error("query_id is required.")
+    try:
+        query_id = int(query_id)
+    except (TypeError, ValueError):
+        return _json_error("query_id must be an integer.")
+
+    try:
+        uq = UnansweredQuery.objects.get(pk=query_id)
+    except UnansweredQuery.DoesNotExist:
+        return _json_error(f"UnansweredQuery with query_id={query_id} not found.", status=404)
+
+    # Create the document using the existing service
+    try:
+        result = services.create_document(
+            chunk_id=data.get("chunk_id", ""),
+            content=data.get("content", ""),
+            doc_type=data.get("doc_type", "general"),
+            topic=data.get("topic"),
+            department=data.get("department"),
+            meta=data.get("meta"),
+            source_file=data.get("source_file", "admin_panel"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("create_document failed inside unanswered_queries_answer_view")
+        return _json_error(f"Document creation failed: {exc}", status=500)
+
+    if "error" in result:
+        return _json_error(result["error"])
+
+    # Mark query as answered
+    uq.status = UnansweredQuery.STATUS_SUCCESS
+    uq.answered_doc_id = result.get("doc_id")
+    uq.answered_chunk_id = result.get("chunk_id")
+    uq.save(update_fields=["status", "answered_doc_id", "answered_chunk_id", "updated_at"])
+
+    return JsonResponse({
+        "success": True,
+        "query_id": query_id,
+        "status": "success",
+        "doc_id": result.get("doc_id"),
+        "chunk_id": result.get("chunk_id"),
+        "document": result.get("document"),
+    }, status=201)
+
+
+@csrf_exempt
+@api_view(["POST"])
+def unanswered_queries_mark_success_view(request: HttpRequest) -> JsonResponse:
+    """POST /admin-panel/api/unanswered-queries/mark-success/
+
+    Marks an unanswered query as 'success' after the frontend has already
+    created the document via the standard /api/create/ endpoint.
+
+    JSON body:
+        {
+            "query_id": 5,          // required
+            "doc_id":   42,         // optional — doc that answers this query
+            "chunk_id": "..."       // optional
+        }
+    """
+    from rag_api.models import UnansweredQuery  # noqa: WPS433
+
+    data = _read_json_body(request)
+    if not data:
+        return _json_error("Expected a JSON body.")
+
+    query_id = data.get("query_id")
+    if query_id is None:
+        return _json_error("query_id is required.")
+    try:
+        query_id = int(query_id)
+    except (TypeError, ValueError):
+        return _json_error("query_id must be an integer.")
+
+    try:
+        uq = UnansweredQuery.objects.get(pk=query_id)
+    except UnansweredQuery.DoesNotExist:
+        return _json_error(f"UnansweredQuery with query_id={query_id} not found.", status=404)
+
+    doc_id = data.get("doc_id")
+    chunk_id = data.get("chunk_id", "")
+
+    uq.status = UnansweredQuery.STATUS_SUCCESS
+    if doc_id is not None:
+        try:
+            uq.answered_doc_id = int(doc_id)
+        except (TypeError, ValueError):
+            pass
+    if chunk_id:
+        uq.answered_chunk_id = str(chunk_id)
+    uq.save(update_fields=["status", "answered_doc_id", "answered_chunk_id", "updated_at"])
+
+    return JsonResponse({
+        "success": True,
+        "query_id": query_id,
+        "status": "success",
+        "answered_doc_id": uq.answered_doc_id,
+        "answered_chunk_id": uq.answered_chunk_id,
+    })

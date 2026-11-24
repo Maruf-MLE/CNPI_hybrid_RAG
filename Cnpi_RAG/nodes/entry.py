@@ -198,7 +198,15 @@ Relevant institutional entities include:
 Preserve these entities and any other relevant details appearing in the user's query.
 
 PROJECT-SPECIFIC RULE:
-Resolve informal or abbreviated institutional terminology into its canonical CNPI form ONLY when the intended meaning is clear.'''
+Resolve informal or abbreviated institutional terminology into its canonical CNPI form ONLY when the intended meaning is clear.
+
+CRITICAL ENTITY DISTINCTION:
+- "CNPI" = Chapainawabganj Polytechnic Institute. This is the institution this RAG system serves.
+- "CNPISS" = Chapainawabganj Polytechnic Institute Senior Section (or a separate institution). This is a DIFFERENT institution.
+- These two names are NOT interchangeable. NEVER rewrite "CNPISS" as "CNPI" or vice versa.
+- If the user mentions "CNPISS", preserve "CNPISS" exactly in the rewritten query. Do NOT replace it with "CNPI".
+- If the user mentions "CNPI", preserve "CNPI" exactly. Do NOT replace it with "CNPISS".
+- When the user writes "cnpi" or "cnpiss" in any case (uppercase, lowercase, mixed), preserve the exact institution they referred to.'''
 
 EXAMPLES_REFERENCE = '''==================================================
 LAYER 3: EXAMPLES & REFERENCE (CONFIGURABLE)
@@ -312,7 +320,30 @@ Do NOT interpret the following expressions as hidden queries unless an actual qu
 - Preserve the distinction between conversational messages and actual retrieval requests.
 - Do not treat an institution's name appearing in a message as sufficient evidence of a query.
 - A message must contain actual information-seeking intent before it can be rewritten.
-- Use only explicitly available information when resolving ambiguity.'''
+- Use only explicitly available information when resolving ambiguity.
+
+--------------------------------------------------
+6. INSTITUTION NAME PRESERVATION EXAMPLES
+--------------------------------------------------
+
+CNPI and CNPISS are two DIFFERENT institutions. Never substitute one for the other.
+
+User: "CNPISS e ki ki department ache?"
+Output: "What departments are available in CNPISS?"
+
+User: "CNPI te ki ki department ache?"
+Output: "What departments are available in CNPI?"
+
+User: "cnpiss principal er naam ki?"
+Output: "What is the name of the CNPISS principal?"
+
+User: "cnpi principal er naam ki?"
+Output: "What is the name of the CNPI principal?"
+
+User: "CNPISS ar CNPI ki same?"
+Output: "Are CNPISS and CNPI the same institution?"
+
+RULE: Never rewrite "CNPISS" as "CNPI" or "CNPI" as "CNPISS". Preserve the exact institution name the user mentioned.'''
 
 
 rewrite_prompt = ChatPromptTemplate.from_messages([

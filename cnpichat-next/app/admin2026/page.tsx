@@ -62,7 +62,19 @@ interface PriorityDoc {
   department?: string;
 }
 
-type Tab = "update" | "add" | "captain" | "priority";
+interface UnansweredQuery {
+  query_id: number;
+  user_query: string;
+  rewritten_query?: string;
+  query_source?: string;
+  status: "pending" | "success";
+  answered_doc_id?: number;
+  answered_chunk_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+type Tab = "update" | "add" | "captain" | "priority" | "unanswered";
 type ToastKind = "ok" | "err" | "info";
 
 interface Toast {
@@ -193,6 +205,7 @@ export default function AdminPage() {
   const [topic, setTopic] = useState("");
   const [regen, setRegen] = useState(true);
   const [updateBusy, setUpdateBusy] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [updateResult, setUpdateResult] = useState<{
     before: DocResult | null;
     after: DocResult | null;
@@ -242,6 +255,25 @@ export default function AdminPage() {
   const [selectedDocForPriority, setSelectedDocForPriority] = useState<DocResult | null>(null);
   const [priorityOrder, setPriorityOrder] = useState(0);
   const [priorityReason, setPriorityReason] = useState("");
+
+  // Unanswered queries tab
+  const [uqList, setUqList] = useState<UnansweredQuery[]>([]);
+  const [uqStatusFilter, setUqStatusFilter] = useState<"" | "pending" | "success">("pending");
+  const [uqBusy, setUqBusy] = useState(false);
+  const [uqLoaded, setUqLoaded] = useState(false);
+  const [uqSelectedId, setUqSelectedId] = useState<number | null>(null);
+  const [uqSelectedQuery, setUqSelectedQuery] = useState("");
+  // answer form — mirrors Add New tab fields exactly (chunk_id auto-generated)
+  const [uqContent, setUqContent] = useState("");
+  const [uqDocType, setUqDocType] = useState("documents");
+  const [uqDepartment, setUqDepartment] = useState("");
+  const [uqTopic, setUqTopic] = useState("");
+  const [uqMeta, setUqMeta] = useState("");
+  const [uqNumQuestions, setUqNumQuestions] = useState(10);
+  const [uqImage, setUqImage] = useState<File | null>(null);
+  const [uqImagePreview, setUqImagePreview] = useState<string>("");
+  const [uqSubmitBusy, setUqSubmitBusy] = useState(false);
+  const [uqAnswerResult, setUqAnswerResult] = useState<string>("");
 
   // ── toast helper ─────────────────────────────────────────────────────────
 
@@ -352,6 +384,46 @@ export default function AdminPage() {
       setUpdateBusy(false);
     }
   }, [lookupKey, content, docType, topic, department, regen, toast]);
+
+  // ── delete ────────────────────────────────────────────────────────────────
+
+  const doDelete = useCallback(async () => {
+    const key = lookupKey.trim();
+    if (!key) return toast("Enter or load doc_id or chunk_id first.", "err");
+
+    if (!window.confirm(`Are you sure you want to permanently delete document "${key}"?`)) {
+      return;
+    }
+
+    const isNum = /^\d+$/.test(key);
+    const body: Record<string, unknown> = {};
+    if (isNum) body.doc_id = parseInt(key, 10);
+    else body.chunk_id = key;
+
+    setDeleteBusy(true);
+    try {
+      const { ok, d } = await apiFetch(`${MAIN_API}/delete/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+      if (!ok) return toast((d.error as string) || "Delete failed", "err");
+
+      toast(`Deleted document "${key}" (doc_id=${d.doc_id})`, "ok");
+      setLookupKey("");
+      setContent("");
+      setDocType("");
+      setTopic("");
+      setDepartment("");
+      setUpdateResult(null);
+      loadStats();
+    } catch (e) {
+      toast("Network error: " + e, "err");
+    } finally {
+      setDeleteBusy(false);
+    }
+  }, [lookupKey, toast, loadStats]);
 
   // ── handle image upload ──────────────────────────────────────────────────
 
@@ -717,10 +789,176 @@ export default function AdminPage() {
   );
 
   // Auto-load captains when switching to captain tab
+  // ── unanswered queries ──────────────────────────────────────────────
+
+  const loadUnansweredQueries = useCallback(async (statusOverride?: string) => {
+    setUqBusy(true);
+    try {
+      const status = statusOverride !== undefined ? statusOverride : uqStatusFilter;
+      const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+      const { ok, d } = await apiFetch(`${API}/unanswered-queries/${qs}`);
+      if (!ok) return toast((d.error as string) || "Load failed", "err");
+      setUqList((d.queries as UnansweredQuery[]) || []);
+      setUqLoaded(true);
+    } catch (e) {
+      toast("Network error: " + e, "err");
+    } finally {
+      setUqBusy(false);
+    }
+  }, [uqStatusFilter, toast]);
+
+  const handleUqImageChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith("image/")) { toast("Please select an image file.", "err"); return; }
+    if (file.size > 10 * 1024 * 1024) { toast("Image size must be less than 10MB.", "err"); return; }
+    setUqImage(file);
+    const reader = new FileReader();
+    reader.onloadend = () => setUqImagePreview(reader.result as string);
+    reader.readAsDataURL(file);
+  }, [toast]);
+
+  const removeUqImage = useCallback(() => { setUqImage(null); setUqImagePreview(""); }, []);
+
+  const submitUnansweredAnswer = useCallback(async () => {
+    if (!uqSelectedId) return toast("Select a query first.", "err");
+    // chunk_id is always auto-generated by the backend (answer-{uuid})
+    if (!uqImage && uqContent.trim().length < 11)
+      return toast("Content must be at least 11 characters, or provide an image.", "err");
+
+    setUqSubmitBusy(true);
+    setUqAnswerResult(
+      '<div style="color:#94a3b8;text-align:center;padding:20px">' +
+      (uqImage ? " image & extracting text" : "") +
+      "⏳ Processing…</div>"
+    );
+
+    try {
+      let createOk: boolean;
+      let createD: Record<string, unknown>;
+
+      if (uqImage) {
+        const formData = new FormData();
+        formData.append("image", uqImage);
+        // chunk_id omitted — backend auto-generates answer-{uuid}
+        if (uqContent.trim()) formData.append("content", uqContent.trim());
+        formData.append("doc_type", uqDocType);
+        if (uqTopic.trim()) formData.append("topic", uqTopic.trim());
+        if (uqDepartment) formData.append("department", uqDepartment);
+        if (uqMeta.trim()) formData.append("meta", uqMeta.trim());
+        formData.append("source_file", "admin_unanswered");
+        formData.append("num_questions", String(uqNumQuestions));
+        const resp = await fetch(`${MAIN_API}/create/`, {
+          method: "POST", credentials: "include", body: formData,
+        });
+        createD = await resp.json();
+        createOk = resp.ok;
+      } else {
+        const body = {
+          // chunk_id omitted — backend auto-generates answer-{uuid}
+          content: uqContent.trim(),
+          doc_type: uqDocType,
+          topic: uqTopic.trim() || null,
+          department: uqDepartment || null,
+          meta: uqMeta.trim() || null,
+          source_file: "admin_unanswered",
+          num_questions: uqNumQuestions,
+        };
+        const r = await apiFetch(`${MAIN_API}/create/`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        createOk = r.ok; createD = r.d;
+      }
+
+      if (!createOk) {
+        const errMsg = (createD.error as string) || "Create failed";
+        toast(errMsg, "err");
+        setUqAnswerResult(`<div style="color:#ef4444;padding:10px">${errMsg}</div>`);
+        return;
+      }
+
+      // Mark the unanswered query as success
+      await apiFetch(`${API}/unanswered-queries/mark-success/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query_id: uqSelectedId,
+          doc_id: createD.doc_id,
+          chunk_id: createD.chunk_id,
+        }),
+      });
+
+      // Same success display as handleCreateSuccess
+      const xlat = createD.translation_performed ? " · translated Bengali→English" : "";
+      const metaExtracted = createD.metadata_extraction_success ? " · LLM extracted" : "";
+      const imgExtracted = createD.image_text_extracted ? " · image text extracted" : "";
+      const dateInfo = createD.context_added_date
+        ? ` · ${createD.context_added_date} ${createD.context_added_time} BST` : "";
+      const noticeInfo = createD.inserted_into_notices || createD.synced_to_notices
+        ? ` · notice_id=${createD.notice_id}` : "";
+      toast(
+        `Query #${uqSelectedId} success. doc_id=${createD.doc_id}${xlat}${imgExtracted}${metaExtracted}${dateInfo}${noticeInfo}`,
+        "ok"
+      );
+
+      const embeddingContent = (createD.embedding_content as string) || "";
+      const storedContent =
+        (createD.document as { content?: string })?.content ||
+        (createD.stored_content as string) || "";
+      const temporalAnalysis = createD.temporal_analysis as Record<string, unknown> | null;
+      let temporalDisplay = "";
+      if (temporalAnalysis && typeof temporalAnalysis === "object") {
+        const tj = JSON.stringify(temporalAnalysis, null, 2);
+        temporalDisplay =
+          `<div style="margin-bottom:12px">` +
+          `<div style="font-size:11px;color:#f59e0b;font-weight:600;margin-bottom:4px">Temporal Analysis</div>` +
+          `<pre style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;` +
+          `font-size:11px;max-height:140px;overflow:auto;color:#22c55e;margin:0">${esc(tj)}</pre></div>`;
+      }
+
+      setUqAnswerResult(
+        `<div style="background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px">` +
+        `<div style="font-size:12px;color:#94a3b8;margin-bottom:10px">` +
+        `Query #${uqSelectedId} marked success &middot; ` +
+        `doc_id: ${esc(String(createD.doc_id))} &middot; chunk_id: <b>${esc(String(createD.chunk_id))}</b>` +
+        `${createD.metadata_extraction_success ? ' &middot; <span style="color:#22c55e">LLM Metadata</span>' : ''}` +
+        `${createD.temporal_analysis_performed ? ' &middot; <span style="color:#f59e0b">Temporal</span>' : ''}` +
+        `</div>${temporalDisplay}` +
+        (embeddingContent
+          ? `<div style="margin-bottom:10px"><div style="font-size:11px;color:#38bdf8;font-weight:600;margin-bottom:4px">Embedding Content</div>` +
+            `<div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;` +
+            `white-space:pre-wrap;font-family:monospace;max-height:160px;overflow:auto;line-height:1.6">${esc(embeddingContent)}</div></div>`
+          : "") +
+        `<div><div style="font-size:11px;color:#94a3b8;font-weight:600;margin-bottom:4px">Stored Content</div>` +
+        `<div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;font-size:12px;` +
+        `white-space:pre-wrap;font-family:monospace;max-height:160px;overflow:auto;line-height:1.6">${esc(storedContent)}</div></div>` +
+        `</div>`
+      );
+
+      setUqSelectedId(null); setUqSelectedQuery("");
+      setUqContent(""); setUqDocType("documents");
+      setUqTopic(""); setUqDepartment(""); setUqMeta(""); setUqNumQuestions(10);
+      setUqImage(null); setUqImagePreview("");
+      loadStats();
+      loadUnansweredQueries();
+    } catch (e) {
+      toast("Network error: " + e, "err");
+      setUqAnswerResult("");
+    } finally {
+      setUqSubmitBusy(false);
+    }
+  }, [
+    uqSelectedId, uqDocType, uqContent, uqTopic, uqDepartment,
+    uqMeta, uqNumQuestions, uqImage, toast, loadStats, loadUnansweredQueries,
+  ]);
+
   const switchTab = (t: Tab) => {
     setTab(t);
     if (t === "captain") loadCaptains();
     if (t === "priority") loadPriorityDocs();
+    if (t === "unanswered") loadUnansweredQueries();
   };
 
   // ── priority documents ────────────────────────────────────────────────────
@@ -1406,12 +1644,13 @@ export default function AdminPage() {
               flexShrink: 0,
             }}
           >
-            {(["update", "add", "captain", "priority"] as Tab[]).map((t) => {
+            {(["update", "add", "captain", "priority", "unanswered"] as Tab[]).map((t) => {
               const labels: Record<Tab, string> = {
                 update: "✏️ Update",
                 add: "➕ Add New",
                 captain: "🎖️ Captain",
                 priority: "⭐ Priority",
+                unanswered: "❓ Unanswered",
               };
               return (
                 <button
@@ -1526,6 +1765,19 @@ export default function AdminPage() {
                     }}
                   >
                     Clear
+                  </button>
+                  <button
+                    style={{
+                      ...S.btnSecondary,
+                      background: "#450a0a",
+                      color: "#fca5a5",
+                      border: "1px solid #7f1d1d",
+                      opacity: deleteBusy ? 0.5 : 1,
+                    }}
+                    onClick={doDelete}
+                    disabled={deleteBusy}
+                  >
+                    {deleteBusy ? "…" : "Delete Row"}
                   </button>
                   <button
                     style={{ ...S.btn, opacity: updateBusy ? 0.5 : 1 }}
@@ -2474,6 +2726,272 @@ export default function AdminPage() {
                   <br />• Priority docs appear first in retrieval results
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* ── TAB: Unanswered Queries ── */}
+          {tab === "unanswered" && (
+            <div style={{ ...S.body, display: "flex", flexDirection: "column", gap: 12, flex: 1, overflow: "auto" }}>
+
+              {/* Filter & Load */}
+              <div style={{ display: "flex", gap: 10, alignItems: "center", flexShrink: 0 }}>
+                <select
+                  style={{ ...S.select, width: 140 }}
+                  value={uqStatusFilter}
+                  onChange={(e) => {
+                    const v = e.target.value as "" | "pending" | "success";
+                    setUqStatusFilter(v);
+                    loadUnansweredQueries(v);
+                  }}
+                >
+                  <option value="">All</option>
+                  <option value="pending">Pending</option>
+                  <option value="success">Success</option>
+                </select>
+                <button
+                  style={{ ...S.btnSecondary, opacity: uqBusy ? 0.5 : 1 }}
+                  onClick={() => loadUnansweredQueries()}
+                  disabled={uqBusy}
+                >
+                  {uqBusy ? "…" : "Load"}
+                </button>
+                {uqLoaded && (
+                  <span style={{ marginLeft: "auto", fontSize: 12, color: "#94a3b8" }}>
+                    {uqList.length} queries
+                  </span>
+                )}
+              </div>
+
+              <p style={{ fontSize: 12, color: "#94a3b8", margin: 0 }}>
+                Queries that returned “no answer found”. Click a row to answer it.
+              </p>
+
+              {/* Query list */}
+              <div style={{ flex: 1, overflow: "auto" }}>
+                {!uqLoaded ? (
+                  <div style={{ color: "#94a3b8", textAlign: "center", padding: 30, fontSize: 13 }}>
+                    Click Load to fetch unanswered queries.
+                  </div>
+                ) : uqList.length === 0 ? (
+                  <div style={{ color: "#94a3b8", textAlign: "center", padding: 30, fontSize: 13 }}>
+                    No queries found.
+                  </div>
+                ) : (
+                  uqList.map((q) => (
+                    <div
+                      key={q.query_id}
+                      onClick={() => {
+                        setUqSelectedId(q.query_id);
+                        setUqSelectedQuery(q.user_query);
+                        setUqAnswerResult("");
+                      }}
+                      style={{
+                        background: "#273449",
+                        border: `1px solid ${uqSelectedId === q.query_id ? "#818cf8" : "#334155"}`,
+                        borderRadius: 10,
+                        padding: 12,
+                        marginBottom: 8,
+                        cursor: "pointer",
+                        boxShadow: uqSelectedId === q.query_id ? "0 0 0 2px rgba(129,140,248,.25)" : "none",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#94a3b8", marginBottom: 6 }}>
+                        <span style={{ fontFamily: "monospace" }}>
+                          #{q.query_id}
+                          {" · "}
+                          <span style={{ color: q.status === "success" ? "#22c55e" : "#f59e0b", fontWeight: 600 }}>
+                            {q.status}
+                          </span>
+                        </span>
+                        <span>{q.query_source || ""} · {(q.created_at || "").slice(0, 16)}</span>
+                      </div>
+                      <div style={{ fontSize: 13, whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 80, overflow: "auto", fontFamily: "monospace" }}>
+                        {q.user_query}
+                      </div>
+                      {q.rewritten_query && q.rewritten_query !== q.user_query && (
+                        <div style={{ fontSize: 11, color: "#94a3b8", fontFamily: "monospace", marginTop: 4 }}>
+                          Rewritten: {q.rewritten_query}
+                        </div>
+                      )}
+                      {q.answered_chunk_id && (
+                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                          <span style={{ fontSize: 11, background: "#0f172a", border: "1px solid #22c55e", padding: "2px 7px", borderRadius: 6, color: "#22c55e" }}>
+                            answered: {q.answered_chunk_id}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Answer form — shown when a query is selected — identical to Add New */}
+              {uqSelectedId !== null && (
+                <div style={{ borderTop: "1px solid #334155", paddingTop: 14, flexShrink: 0 }}>
+                  <div style={{ fontSize: 13, color: "#38bdf8", fontWeight: 600, marginBottom: 10 }}>
+                    Answer Query #{uqSelectedId}:
+                    <span style={{ color: "#e2e8f0", fontWeight: 400, marginLeft: 6 }}>
+                      {uqSelectedQuery.slice(0, 80)}{uqSelectedQuery.length > 80 ? "…" : ""}
+                    </span>
+                  </div>
+
+                  {/* chunk_id is always auto-generated by backend as answer-{uuid} */}
+                  <div style={{ fontSize: 11, color: "#22c55e", marginBottom: 10 }}>
+                    chunk_id — auto-generated
+                  </div>
+
+                  <div style={S.field}>
+                    <label style={S.label}>
+                      Content{" "}
+                      <span style={{ color: "#94a3b8", fontWeight: 400 }}>
+                        (min 11 chars – Bengali auto-translated → English)
+                      </span>
+                    </label>
+                    <textarea
+                      style={S.textarea}
+                      placeholder="New document content…"
+                      value={uqContent}
+                      onChange={(e) => setUqContent(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={S.field}>
+                    <label style={S.label}>
+                      Image Upload{" "}
+                      <span style={{ color: "#94a3b8", fontWeight: 400 }}>
+                        (optional – Gemini will extract text from image)
+                      </span>
+                    </label>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleUqImageChange}
+                      style={{ ...S.input, padding: "8px 11px", cursor: "pointer" }}
+                    />
+                    {uqImagePreview && (
+                      <div style={{ marginTop: 10, position: "relative", display: "inline-block" }}>
+                        <img
+                          src={uqImagePreview}
+                          alt="Preview"
+                          style={{ maxWidth: "100%", maxHeight: 160, borderRadius: 8, border: "1px solid #334155" }}
+                        />
+                        <button
+                          onClick={removeUqImage}
+                          style={{ position: "absolute", top: 8, right: 8, background: "#450a0a",
+                            color: "#fca5a5", border: "1px solid #7f1d1d", borderRadius: 6,
+                            padding: "4px 8px", fontSize: 12, fontWeight: 600, cursor: "pointer" }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={S.two}>
+                    <div style={S.field}>
+                      <label style={S.label}>
+                        doc_type (Table Name)
+                        {uqDocType === "priority_documents" && (
+                          <span style={{ color: "#38bdf8", fontWeight: 400, marginLeft: 6 }}>
+                            Will auto-add to priority list
+                          </span>
+                        )}
+                      </label>
+                      <select
+                        style={{ ...S.select, borderColor: uqDocType === "priority_documents" ? "#38bdf8" : "#334155" }}
+                        value={uqDocType}
+                        onChange={(e) => setUqDocType(e.target.value)}
+                      >
+                        {[
+                          "documents", "priority_documents", "notices", "buildings",
+                          "departments", "designations", "exam_routines", "facilities",
+                          "future_plans", "institutions", "lab_assignments", "labs",
+                          "people", "rooms", "routine_classes", "routines", "subjects",
+                        ].map((dt) => (
+                          <option key={dt} value={dt}>
+                            {dt === "priority_documents" ? "priority_documents (auto-priority)" : dt}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div style={S.field}>
+                      <label style={S.label}>department</label>
+                      <select
+                        style={S.select}
+                        value={uqDepartment}
+                        onChange={(e) => setUqDepartment(e.target.value)}
+                      >
+                        <option value="">(none)</option>
+                        {["CST","ET","ENT","RAC","FT","MT","Non-Tech","General"].map((d) => (
+                          <option key={d}>{d}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style={S.field}>
+                    <label style={S.label}>topic</label>
+                    <input
+                      style={S.input}
+                      type="text"
+                      placeholder="topic"
+                      value={uqTopic}
+                      onChange={(e) => setUqTopic(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={S.field}>
+                    <label style={S.label}>
+                      Number of Questions for Embedding{" "}
+                      <span style={{ color: "#999", fontSize: "0.9em" }}>
+                        (min 5, max 30 — LLM generates these for semantic search)
+                      </span>
+                    </label>
+                    <input
+                      style={{ ...S.input, width: "120px" }}
+                      type="number" min="5" max="30" placeholder="10"
+                      value={uqNumQuestions}
+                      onChange={(e) => setUqNumQuestions(Math.max(5, Math.min(30, parseInt(e.target.value) || 10)))}
+                    />
+                  </div>
+
+                  <div style={S.field}>
+                    <label style={S.label}>meta (JSON, optional)</label>
+                    <input
+                      style={S.input}
+                      type="text"
+                      placeholder='{"key":"value"}'
+                      value={uqMeta}
+                      onChange={(e) => setUqMeta(e.target.value)}
+                    />
+                  </div>
+
+                  {uqAnswerResult && (
+                    <div dangerouslySetInnerHTML={{ __html: uqAnswerResult }} style={{ marginBottom: 10 }} />
+                  )}
+
+                  <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginBottom: 12 }}>
+                    <button
+                      style={S.btnSecondary}
+                      onClick={() => {
+                        setUqSelectedId(null); setUqSelectedQuery(""); setUqAnswerResult("");
+                        setUqContent(""); setUqDocType("documents");
+                        setUqTopic(""); setUqDepartment(""); setUqMeta(""); setUqNumQuestions(10);
+                        setUqImage(null); setUqImagePreview("");
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      style={{ ...S.btn, opacity: uqSubmitBusy ? 0.5 : 1 }}
+                      onClick={submitUnansweredAnswer}
+                      disabled={uqSubmitBusy}
+                    >
+                      {uqSubmitBusy ? "…" : "Add Doc & Mark Success"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </section>

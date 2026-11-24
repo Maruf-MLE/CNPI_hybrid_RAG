@@ -224,15 +224,45 @@ _NO_ANSWER_PROMPT = ChatPromptTemplate.from_messages([
     ("human", "User question: {user_input}\n\nCurrent Date & Time: {current_datetime}")
 ])
 
+def _save_unanswered_query(user_input: str, rewritten_query: str, query_source: str) -> None:
+    """Persist the unanswered query to the database (Django ORM via Django setup)."""
+    try:
+        import django
+        import os as _os
+        import sys as _sys
+
+        # Ensure Django is configured
+        if not django.conf.settings.configured:
+            # Add cnpi_api directory to sys.path so Django settings are importable
+            _cnpi_api_dir = str(project_root.parent / "cnpi_api")
+            if _cnpi_api_dir not in _sys.path:
+                _sys.path.insert(0, _cnpi_api_dir)
+            _os.environ.setdefault("DJANGO_SETTINGS_MODULE", "cnpi_api.settings")
+            django.setup()
+
+        from rag_api.models import UnansweredQuery  # noqa: WPS433
+        UnansweredQuery.objects.create(
+            user_query=user_input,
+            rewritten_query=rewritten_query or "",
+            query_source=query_source or "default",
+            status=UnansweredQuery.STATUS_PENDING,
+        )
+        print(f"[no_answer_found] Saved unanswered query to DB: {user_input[:60]}")
+    except Exception as e:
+        print(f"[no_answer_found] Failed to save unanswered query to DB: {e}")
+
+
 def no_answer_found_node(state: RAGState) -> Dict[str, Any]:
     """Generate a polite apology when no valid answer could be produced."""
     user_input = state.get("user_input", "")
-    
+    rewritten_query = state.get("rewritten_query", "")
+    query_source = state.get("query_source", "default")
+
     print(f"[no_answer_found] Generating fallback response for query: {user_input}")
-    
+
     llm = get_llm()
     chain = _NO_ANSWER_PROMPT | llm
-    
+
     try:
         response = chain.invoke({
             "user_input": user_input,
@@ -245,6 +275,9 @@ def no_answer_found_node(state: RAGState) -> Dict[str, Any]:
                         "আপনার ক্লাস ক্যাপ্টেন বা ক্লাস টিচারের সাথে যোগাযোগ করুন, অথবা "
                         "তথ্য কর্মকর্তা দুর্গাচরণ রায় স্যারের সাথে যোগাযোগ করুন — "
                         "তারা আপনাকে এই তথ্য দিতে পারবেন।")
+
+    # Save unanswered query asynchronously (non-blocking; failure is logged, not raised)
+    _save_unanswered_query(user_input, rewritten_query, query_source)
 
     return {
         "final_answer": final_answer,
