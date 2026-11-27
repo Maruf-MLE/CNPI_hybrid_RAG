@@ -32,6 +32,7 @@ interface Message {
     estimatedWait: number;
   };
   _key?: string;             // ← Internal tracking key for streaming bubbles
+  _done?: boolean;           // ← true after typewriter finishes (show contexts/date)
 }
 
 const THINKING_STEPS = [
@@ -73,6 +74,7 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>(initialMessages);
   const [inputValue, setInputValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false); // true while typewriter runs
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [sessionId, setSessionId] = useState<string>("");
   const [showOptions, setShowOptions] = useState(true);
@@ -105,8 +107,12 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    scrollToBottom();
-  }, [messages, isTyping]);
+    // Only auto-scroll when NOT streaming (typewriter running).
+    // During typewriter, user may scroll up freely.
+    if (!isStreaming) {
+      scrollToBottom();
+    }
+  }, [messages, isTyping, isStreaming]);
 
   // Keep refs in sync with state so polling closure always reads latest
   useEffect(() => {
@@ -160,8 +166,9 @@ export default function Home() {
           const contexts: Context[] = retryData.contexts || [];
           const bubbleKey = `retry-${Date.now()}`;
 
-          setMessages(prev => [...prev, { role: "ai", content: "", _key: bubbleKey, contexts }]);
+          setMessages(prev => [...prev, { role: "ai", content: "", _key: bubbleKey, contexts, _done: false }]);
           setIsTyping(false);
+          setIsStreaming(true);
 
           const tokens = fullAnswer.match(/\S+|\s+/g) ?? [];
           for (const token of tokens) {
@@ -170,6 +177,11 @@ export default function Home() {
               prev.map(m => m._key === bubbleKey ? { ...m, content: m.content + token } : m)
             );
           }
+
+          setIsStreaming(false);
+          setMessages(prev =>
+            prev.map(m => m._key === bubbleKey ? { ...m, _done: true } : m)
+          );
         } else if (retryRes.status === 429) {
           // Still throttled — re-enter queue state instead of silently failing
           const queueData = await retryRes.json();
@@ -357,8 +369,9 @@ export default function Home() {
       const contexts: Context[] = data.contexts || [];
       const bubbleKey = `ai-${Date.now()}`;
 
-      setMessages(prev => [...prev, { role: "ai", content: "", _key: bubbleKey, contexts }]);
+      setMessages(prev => [...prev, { role: "ai", content: "", _key: bubbleKey, contexts, _done: false }]);
       setIsTyping(false);
+      setIsStreaming(true);
 
       // Split into tokens (words + whitespace) and append with a small delay
       const tokens = fullAnswer.match(/\S+|\s+/g) ?? [];
@@ -368,6 +381,12 @@ export default function Home() {
           prev.map(m => m._key === bubbleKey ? { ...m, content: m.content + token } : m)
         );
       }
+
+      // Mark done — triggers contexts/date section to appear
+      setIsStreaming(false);
+      setMessages(prev =>
+        prev.map(m => m._key === bubbleKey ? { ...m, _done: true } : m)
+      );
     } catch (error) {
       console.error(error);
       setMessages(prev => [...prev, { role: "ai", content: "An error occurred connecting to the server." }]);
@@ -487,8 +506,8 @@ export default function Home() {
                     {msg.content}
                   </ReactMarkdown>
                   
-                  {/* Context dates and source button for AI messages */}
-                  {isBot && msg.contexts && msg.contexts.length > 0 && (
+                  {/* Context dates and source button for AI messages — hidden while typewriter is running */}
+                  {isBot && msg._done !== false && msg.contexts && msg.contexts.length > 0 && (
                      <div style={{ marginTop: "12px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
                        {/* Show highest scored context date */}
                        {(() => {

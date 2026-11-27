@@ -69,11 +69,11 @@ def _row_to_dict(row) -> dict[str, Any]:
 # Connection (reuse Cnpi_RAG db_utils so DATABASE_URL / SSL is honoured)
 # ---------------------------------------------------------------------------
 
-def _get_conn():
+def _get_conn(allow_write: bool = True):
     from utils.db_utils import get_db_connection  # noqa: WPS433
 
     # ★ Admin panel needs write access to INSERT/UPDATE documents and notices
-    conn = get_db_connection(allow_write=True)
+    conn = get_db_connection(allow_write=allow_write)
     if conn is None:
         raise RuntimeError("Could not connect to the database. Check DATABASE_URL / DB_* env vars.")
     return conn
