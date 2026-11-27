@@ -2,9 +2,11 @@
 Views for the RAG API.
 """
 
+import json
 import logging
 import uuid
 
+from django.http import StreamingHttpResponse
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -179,6 +181,122 @@ def chat_view(request):
         # ====================================================================
         queue_manager.release(session_id)
         logger.info(f"Session {session_id} released from queue")
+
+
+# ---------------------------------------------------------------------------
+# Streaming chat endpoint — SSE (Server-Sent Events)
+# ---------------------------------------------------------------------------
+
+@api_view(["POST"])
+def stream_chat_view(request):
+    """POST /api/chat/stream/
+
+    Same as chat_view but streams the final answer token-by-token using
+    Server-Sent Events (SSE). The frontend can read this with a ReadableStream
+    reader to display words as they arrive.
+
+    Request body (JSON):
+        {
+            "message": "CST department er CI ke?",
+            "session_id": "abc123",         // optional
+            "query_source": "web"           // optional
+        }
+
+    SSE event format:
+        data: {"token": "word "}\\n\\n          ← one per word/whitespace chunk
+        data: {"done": true, "answer_status": "found", ...}\\n\\n  ← final event
+
+    On queue full (HTTP 429 before streaming starts):
+        Normal JSON 429 response (same as chat_view).
+    """
+    serializer = ChatRequestSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    message = serializer.validated_data["message"].strip()
+    session_id = serializer.validated_data.get("session_id", "").strip()
+    query_source = serializer.validated_data.get("query_source", "default").strip()
+
+    logger.info("Stream request query_source: '%s' message: %s", query_source, message[:50])
+
+    if not message:
+        return Response(
+            {"error": "message field cannot be empty."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if not session_id:
+        session_id = uuid.uuid4().hex[:16]
+
+    # ── Queue check ──
+    queue_manager = get_queue_manager()
+    can_proceed, queue_position, estimated_wait = queue_manager.can_proceed(session_id)
+
+    if not can_proceed:
+        logger.info(f"Stream session {session_id} queued. Position: {queue_position}")
+        return Response(
+            {
+                "queued": True,
+                "queue_position": queue_position,
+                "estimated_wait_seconds": estimated_wait,
+                "message": "অনুগ্রহ করে অপেক্ষা করুন, আপনি সারিতে আছেন...",
+                "session_id": session_id,
+            },
+            status=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    chat_history = chat_store.get_history(session_id)
+
+    def sse_generator():
+        """Run the full RAG pipeline, then stream the answer and persist history."""
+        try:
+            from .rag_engine import run_rag
+            import re
+
+            result = run_rag(
+                user_input=message,
+                chat_history=chat_history,
+                query_source=query_source,
+            )
+
+            # Persist updated chat history immediately after pipeline completes
+            chat_store.set_history(session_id, result["messages"])
+
+            final_answer = result.get("final_answer", "")
+
+            # Stream token by token (words + whitespace chunks)
+            tokens = re.findall(r'\S+|\s+', final_answer)
+            for token in tokens:
+                yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
+
+            # Final done event with metadata
+            done_payload = {
+                "done": True,
+                "session_id": session_id,
+                "answer_status": result.get("answer_status", ""),
+                "decided_path": result.get("decided_path", ""),
+                "rewritten_query": result.get("rewritten_query", ""),
+                "contexts": result.get("contexts", []),
+                "debug_info": result.get("debug_info", {}),
+            }
+            yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+
+        except Exception as e:
+            logger.exception("Stream RAG pipeline error for session %s", session_id)
+            error_payload = {"error": str(e), "done": True}
+            yield f"data: {json.dumps(error_payload)}\n\n"
+        finally:
+            queue_manager.release(session_id)
+            logger.info(f"Stream session {session_id} released from queue")
+
+    response = StreamingHttpResponse(
+        sse_generator(),
+        content_type="text/event-stream; charset=utf-8",
+    )
+    response["Cache-Control"] = "no-cache"
+    response["X-Accel-Buffering"] = "no"  # disable nginx buffering
+    response["Access-Control-Allow-Origin"] = "*"
+    return response
 
 
 # ---------------------------------------------------------------------------

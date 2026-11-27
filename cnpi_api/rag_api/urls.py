@@ -19,6 +19,8 @@ from .trending_views import trending_questions_view, track_question_click, gener
 urlpatterns = [
     # Main chat endpoint
     path("chat/", views.chat_view, name="api-chat"),
+    # Streaming chat endpoint (SSE)
+    path("chat/stream/", views.stream_chat_view, name="api-chat-stream"),
     # Session management
     path("sessions/", views.session_list_view, name="api-session-list"),
     path("sessions/<str:session_id>/", views.session_history_view, name="api-session-history"),

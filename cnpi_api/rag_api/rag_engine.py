@@ -124,6 +124,44 @@ def run_rag(user_input: str, chat_history: list | None = None, query_source: str
     }
 
 
+def stream_rag(user_input: str, chat_history: list | None = None, query_source: str = "default"):
+    """Run the full RAG pipeline and then stream the final_answer token-by-token.
+
+    This is a generator function. It first runs the complete pipeline (blocking),
+    then yields SSE-formatted chunks of the final answer text word by word.
+
+    Yields:
+        str — SSE-formatted lines ready to write to StreamingHttpResponse
+              e.g.  'data: {"token": "Hello"}\n\n'
+              Final chunk: 'data: {"done": true, "session_id": "...", ...}\n\n'
+    """
+    import json
+
+    result = run_rag(user_input=user_input, chat_history=chat_history, query_source=query_source)
+
+    final_answer = result.get("final_answer", "")
+
+    # Stream token by token (split on spaces, preserving them)
+    import re
+    tokens = re.findall(r'\S+|\s+', final_answer)
+    for token in tokens:
+        yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
+
+    # Final done event carrying metadata
+    done_payload = {
+        "done": True,
+        "answer_status": result.get("answer_status", ""),
+        "decided_path": result.get("decided_path", ""),
+        "rewritten_query": result.get("rewritten_query", ""),
+        "contexts": result.get("contexts", []),
+        "debug_info": result.get("debug_info", {}),
+    }
+    yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+
+    # Store updated messages so callers can persist them
+    result["_stream_messages"] = result.get("messages", [])
+
+
 def get_graph_visualization() -> str:
     """Return a text representation of the compiled graph (for debugging)."""
     compiled = _get_compiled_graph()

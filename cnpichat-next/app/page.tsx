@@ -31,6 +31,38 @@ interface Message {
     position: number;
     estimatedWait: number;
   };
+  _key?: string;             // ← Internal tracking key for streaming bubbles
+}
+
+const THINKING_STEPS = [
+  "Thinking...",
+  "Researching...",
+  "Analyzing...",
+  "Considering...",
+  "Verifying...",
+  "Preparing...",
+];
+
+function ThinkingIndicator() {
+  const [stepIndex, setStepIndex] = React.useState(0);
+  const [key, setKey] = React.useState(0); // triggers re-animation on text change
+
+  React.useEffect(() => {
+    const interval = setInterval(() => {
+      setStepIndex(prev => (prev + 1) % THINKING_STEPS.length);
+      setKey(prev => prev + 1);
+    }, 1800);
+    return () => clearInterval(interval);
+  }, []);
+
+  return (
+    <div className="thinking-indicator">
+      <div className="thinking-spinner" />
+      <span className="thinking-text" key={key}>
+        {THINKING_STEPS[stepIndex]}
+      </span>
+    </div>
+  );
 }
 
 const initialMessages: Message[] = [
@@ -122,11 +154,22 @@ export default function Home() {
 
         if (retryRes.ok) {
           const retryData = await retryRes.json();
-          setMessages(prev => [...prev, {
-            role: "ai",
-            content: retryData.answer || "Sorry, I couldn't process that.",
-            contexts: retryData.contexts || []
-          }]);
+          if (retryData.session_id) setSessionId(retryData.session_id);
+
+          const fullAnswer: string = retryData.answer || "Sorry, I couldn't process that.";
+          const contexts: Context[] = retryData.contexts || [];
+          const bubbleKey = `retry-${Date.now()}`;
+
+          setMessages(prev => [...prev, { role: "ai", content: "", _key: bubbleKey, contexts }]);
+          setIsTyping(false);
+
+          const tokens = fullAnswer.match(/\S+|\s+/g) ?? [];
+          for (const token of tokens) {
+            await new Promise<void>(resolve => setTimeout(resolve, 18));
+            setMessages(prev =>
+              prev.map(m => m._key === bubbleKey ? { ...m, content: m.content + token } : m)
+            );
+          }
         } else if (retryRes.status === 429) {
           // Still throttled — re-enter queue state instead of silently failing
           const queueData = await retryRes.json();
@@ -309,14 +352,25 @@ export default function Home() {
         setSessionId(data.session_id);
       }
 
-      setMessages([...newMessages, { 
-        role: "ai", 
-        content: data.answer || "Sorry, I couldn't process that.",
-        contexts: data.contexts || []
-      }]);
+      // Typewriter effect — add empty bubble then fill word by word
+      const fullAnswer: string = data.answer || "Sorry, I couldn't process that.";
+      const contexts: Context[] = data.contexts || [];
+      const bubbleKey = `ai-${Date.now()}`;
+
+      setMessages(prev => [...prev, { role: "ai", content: "", _key: bubbleKey, contexts }]);
+      setIsTyping(false);
+
+      // Split into tokens (words + whitespace) and append with a small delay
+      const tokens = fullAnswer.match(/\S+|\s+/g) ?? [];
+      for (const token of tokens) {
+        await new Promise<void>(resolve => setTimeout(resolve, 18));
+        setMessages(prev =>
+          prev.map(m => m._key === bubbleKey ? { ...m, content: m.content + token } : m)
+        );
+      }
     } catch (error) {
       console.error(error);
-      setMessages([...newMessages, { role: "ai", content: "An error occurred connecting to the server." }]);
+      setMessages(prev => [...prev, { role: "ai", content: "An error occurred connecting to the server." }]);
     } finally {
       setIsTyping(false);
     }
@@ -628,9 +682,7 @@ export default function Home() {
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src="/CNPI_chat_remove_bg.png" alt="CNPI Chat" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
               </div>
-              <div className="typing-indicator" style={{ marginLeft: 0 }}>
-                <div className="dot"></div><div className="dot"></div><div className="dot"></div>
-              </div>
+              <ThinkingIndicator />
             </div>
           </div>
         )}
