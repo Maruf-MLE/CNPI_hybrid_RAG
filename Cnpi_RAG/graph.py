@@ -259,7 +259,7 @@ def build_graph():
         - Route directly to sql_retrieve_response (bypass all retrieval steps)
         """
         confidence_score = state.get("confidence_score", 0.0)
-        if confidence_score < 0.7:
+        if confidence_score < 0.1:
             return "hybrid_depth_check"
 
         decided_path = state.get("decided_path", "sql_retrieve")
