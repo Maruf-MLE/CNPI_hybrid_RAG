@@ -45,6 +45,7 @@ for _p in [str(plan_root), str(project_root)]:
 
 from state import RAGState, MAX_RETRIES
 from utils.llm_utils import get_llm, extract_content
+from utils.jev_client import is_jev_enabled, jev_choice
 from langchain_core.prompts import ChatPromptTemplate
 
 
@@ -201,13 +202,13 @@ _SUPPORT_CHECK_PROMPT = ChatPromptTemplate.from_messages([
 def sql_retrieve_support_check_node(state: RAGState) -> Dict[str, Any]:
     """Check if retrieved answer is supported and quality acceptable.
 
-    - "no_support": context lacks actual answer → supported=False, retry_count=MAX_RETRIES (direct fallback to web search)
-    - "hallucination": context has answer, but AI hallucinated/added extra info → supported=False, retry_count += 1 (retry generation)
-    - "yes": context has answer, no hallucination → supported=True, final_answer set (proceed to END)
-    """
-    llm = get_llm()
-    chain = _SUPPORT_CHECK_PROMPT | llm
+    - \"no_support\": context lacks actual answer → supported=False, retry_count=MAX_RETRIES (direct fallback to web search)
+    - \"hallucination\": context has answer, but AI hallucinated/added extra info → supported=False, retry_count += 1 (retry generation)
+    - \"yes\": context has answer, no hallucination → supported=True, final_answer set (proceed to END)
 
+    USE_JEV=true  → TypeSafe Jev Choice API
+    USE_JEV=false → Gemini LLM (default)
+    """
     sql_retrieve_state = state.get("sql_retrieve", {})
     user_input = state.get("user_input", "")
     answer = sql_retrieve_state.get("final_answer", "")
@@ -238,28 +239,22 @@ def sql_retrieve_support_check_node(state: RAGState) -> Dict[str, Any]:
             }
         }
 
-    try:
-        response = chain.invoke({
-            "user_input": user_input,
-            "answer": answer,
-            "context": context,
-        })
-
-        check_result = extract_content(response).strip().lower()
-
-        print(f"[sql_retrieve_support_check] LLM verdict: '{check_result}'")
-
-        if "no_support" in check_result or "not_supported" in check_result or "no support" in check_result:
-            print("[sql_retrieve_support_check] Context does not contain the answer. Direct fallback (skipping retries).")
+    # ------------------------------------------------------------------
+    # verdict helper — shared by both paths
+    # ------------------------------------------------------------------
+    def _apply_verdict(verdict: str) -> Dict[str, Any]:
+        """verdict string → state dict"""
+        if "no_support" in verdict or "not_supported" in verdict or "no support" in verdict:
+            print("[sql_retrieve_support_check] no_support — direct fallback.")
             return {
                 "sql_retrieve": {
                     **sql_retrieve_state,
                     "supported": False,
-                    "retry_count": MAX_RETRIES,  # Direct fallback to web_search_rewrite
+                    "retry_count": MAX_RETRIES,
                 }
             }
-        elif "yes" in check_result and "hallucination" not in check_result:
-            print("[sql_retrieve_support_check] Answer is supported and verified.")
+        elif "yes" in verdict and "hallucination" not in verdict:
+            print("[sql_retrieve_support_check] Answer verified.")
             return {
                 "sql_retrieve": {
                     **sql_retrieve_state,
@@ -270,26 +265,70 @@ def sql_retrieve_support_check_node(state: RAGState) -> Dict[str, Any]:
                 "final_answer": answer,
             }
         else:
-            # Assumed hallucination or extra/fabricated info
-            new_retry_count = retry_count + 1
-            print(f"[sql_retrieve_support_check] Hallucination / extra info detected. Retry {new_retry_count}/{MAX_RETRIES}.")
+            new_retry = retry_count + 1
+            print(f"[sql_retrieve_support_check] Hallucination detected. Retry {new_retry}/{MAX_RETRIES}.")
             return {
                 "sql_retrieve": {
                     **sql_retrieve_state,
                     "supported": False,
-                    "retry_count": new_retry_count,
+                    "retry_count": new_retry,
                 }
             }
 
-    except Exception as e:
-        print(f"[sql_retrieve_support_check] Error: {e}. Treating as supported to avoid crash.")
-        return {
-            "sql_retrieve": {
-                **sql_retrieve_state,
-                "supported": True,
-                "retry_count": retry_count,
-            }
-        }
+    # ------------------------------------------------------------------
+    # JEV PATH — USE_JEV=true
+    # ------------------------------------------------------------------
+    if is_jev_enabled():
+        print("[sql_retrieve_support_check] Using Jev Choice for verdict")
+        try:
+            # state = পুরো system prompt + runtime data
+            jev_state = (
+                f"{SUPPORT_CHECK_SYSTEM_PROMPT}\n\n"
+                f"Query: {user_input}\n\n"
+                f"Answer: {answer}\n\n"
+                f"Context: {context}"
+            )
+            result = jev_choice(
+                state=jev_state,
+                question="Based on the rules above, what is the verdict for this answer?",
+                criteria={
+                    "yes": (
+                        "Context contains the answer AND the generated answer is factually "
+                        "accurate with no hallucination or fabricated extra details."
+                    ),
+                    "hallucination": (
+                        "Context contains the required information BUT the generated answer "
+                        "has incorrect facts, fabricated details, or extra unverified claims."
+                    ),
+                    "no_support": (
+                        "Context does NOT contain the answer, OR the generated answer states "
+                        "that information is missing/not found/not mentioned."
+                    ),
+                },
+            )
+            verdict = result["choice"].strip().lower()
+            print(f"[sql_retrieve_support_check][jev] verdict={verdict} confidence={result['confidence']:.2f}")
+            return _apply_verdict(verdict)
+
+        except Exception as e:
+            print(f"[sql_retrieve_support_check][jev] Error ({e}) — falling back to LLM")
+
+    # ------------------------------------------------------------------
+    # LLM PATH — USE_JEV=false (or Jev failed)
+    # ------------------------------------------------------------------
+    print("[sql_retrieve_support_check] Using LLM for verdict")
+    llm = get_llm()
+    chain = _SUPPORT_CHECK_PROMPT | llm
+
+    try:
+        response = chain.invoke({
+            "user_input": user_input,
+            "answer": answer,
+            "context": context,
+        })
+        check_result = extract_content(response).strip().lower()
+        print(f"[sql_retrieve_support_check] LLM verdict: '{check_result}'")
+        return _apply_verdict(check_result)
 
     except Exception as e:
         print(f"[sql_retrieve_support_check] Error: {e}. Treating as supported to avoid crash.")

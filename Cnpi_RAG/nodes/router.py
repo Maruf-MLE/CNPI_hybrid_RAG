@@ -22,6 +22,7 @@ if str(project_root) not in sys.path:
 
 from state import RAGState, PathName
 from utils.llm_utils import get_llm
+from utils.jev_client import is_jev_enabled, jev_choice
 from langchain_core.messages import SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -783,14 +784,11 @@ _routing_prompt = ChatPromptTemplate.from_messages([
 
 
 def llm_decide_path_node(state: RAGState) -> dict:
-    """Decide routing path based on query analysis."""
-    llm = get_llm()
-    # method="json_mode" is omitted or handled differently depending on the specific LangChain Google GenAI version,
-    # but the explicit prompt handles JSON formatting anyway.
-    routing_chain = _routing_prompt | llm.with_structured_output(
-        RouterOutput
-    )
+    """Decide routing path based on query analysis.
 
+    USE_JEV=true  → TypeSafe Jev Choice API (fast, cheap)
+    USE_JEV=false → Gemini LLM with structured output (default)
+    """
     # Prefer normalized_query (entity-normalized); fallback to rewritten_query
     query = state.get("normalized_query") or state.get("rewritten_query", "")
 
@@ -810,23 +808,60 @@ def llm_decide_path_node(state: RAGState) -> dict:
         print("[router] BTEB/Polytechnic keyword detected → routing to sql_retrieve")
         return {"decided_path": "sql_retrieve", "confidence_score": 0.99}
 
+    # Path normalization map (shared by both routing methods)
+    path_map: dict[str, str] = {
+        "hybrid": "hybrid",
+        "sql_query": "sql_query",
+        "sql_retrieve": "sql_retrieve",
+        "web_search": "web_search",
+        "no_path": "no_path",
+        "not available": "sql_retrieve",
+        "electron": "sql_retrieve",
+        "definition": "sql_retrieve",
+    }
+
+    # -----------------------------------------------------------------------
+    # JEV PATH — USE_JEV=true
+    # -----------------------------------------------------------------------
+    if is_jev_enabled():
+        print("[router] Using Jev Choice for routing")
+        try:
+            # Jev-এর state = LLM-এর system prompt + user query
+            # এতে Jev একই context পায় যা Gemini LLM পেত
+            jev_state = f"{ROUTER_SYSTEM_PROMPT}\n\nQuery: {query}"
+
+            result = jev_choice(
+                state=jev_state,
+                question="Based on the routing rules above, which retrieval path should handle this query?",
+                criteria={
+                    "sql_query": "Latest notice requests, last 5 notices, or class captain information",
+                    "sql_retrieve": "CNPI/polytechnic/BTEB institutional questions not covered by sql_query",
+                    "web_search": "External, current, or factual information outside the CNPI domain",
+                    "hybrid": "Multiple independent intents requiring different retrieval operations or sources",
+                    "no_path": "No retrieval needed; LLM can answer directly from general knowledge",
+                },
+            )
+            raw_path = result["choice"].strip().lower()
+            decided_path = path_map.get(raw_path, "sql_retrieve")
+            confidence_score = max(0.0, min(1.0, float(result["confidence"])))
+            print(f"[router][jev] path={decided_path} confidence={confidence_score:.2f}")
+            return {"decided_path": decided_path, "confidence_score": confidence_score}
+
+        except Exception as e:
+            # Jev failure → fallback to LLM silently
+            print(f"[router][jev] Error ({e}) — falling back to LLM")
+
+    # -----------------------------------------------------------------------
+    # LLM PATH — USE_JEV=false (or Jev failed)
+    # -----------------------------------------------------------------------
+    print("[router] Using LLM for routing")
+    llm = get_llm()
+    routing_chain = _routing_prompt | llm.with_structured_output(RouterOutput)
+
     result = routing_chain.invoke({"rewritten_query": query})
 
-        # Normalize to canonical PathName values
-    path_map: dict[str, str] = {
-            "hybrid": "hybrid",
-            "sql_query": "sql_query",
-            "sql_retrieve": "sql_retrieve",
-            "web_search": "web_search",
-            "no_path": "no_path",
-            "not available": "sql_retrieve",
-            "electron": "sql_retrieve",
-            "definition": "sql_retrieve",
-        }
     raw_path = str(result.path).strip().lower()
     decided_path = path_map.get(raw_path, "sql_retrieve")
-
-        # Ensure confidence is a valid float
     confidence_score = max(0.0, min(1.0, float(result.confidence)))
 
     return {"decided_path": decided_path, "confidence_score": confidence_score}

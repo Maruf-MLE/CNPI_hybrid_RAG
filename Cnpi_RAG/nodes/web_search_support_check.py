@@ -37,6 +37,7 @@ if str(project_root) not in sys.path:
 
 from state import RAGState, MAX_RETRIES
 from utils.llm_utils import get_llm
+from utils.jev_client import is_jev_enabled, jev_choice
 from langchain_core.prompts import ChatPromptTemplate
 
 
@@ -137,19 +138,17 @@ def web_search_support_check_node(state: RAGState) -> Dict[str, Any]:
     Input  : state.web_search.{final_answer, context, retry_count}, state.user_input
     Output : state.web_search.{final_answer, retry_count},
              state.answer_status, state.final_answer (top-level, on success)
-    """
-    llm = get_llm()
-    chain = _SUPPORT_CHECK_PROMPT | llm.with_structured_output(WebSupportCheckOutput)
 
+    USE_JEV=true  → TypeSafe Jev Choice API
+    USE_JEV=false → Gemini LLM with structured output (default)
+    """
     web_search_state = state.get("web_search", {})
     user_input = state.get("user_input", "")
     answer = web_search_state.get("final_answer", "").strip()
     context = web_search_state.get("context", "").strip()
     retry_count = web_search_state.get("retry_count", 0)
 
-    # ------------------------------------------------------------------
     # Guard: nothing to validate
-    # ------------------------------------------------------------------
     if not answer:
         return {
             "web_search": {
@@ -164,9 +163,7 @@ def web_search_support_check_node(state: RAGState) -> Dict[str, Any]:
             "answer_status": "not_found",
         }
 
-    # ------------------------------------------------------------------
-    # Guard: retry cap exceeded — give up gracefully
-    # ------------------------------------------------------------------
+    # Guard: retry cap exceeded
     if retry_count >= MAX_RETRIES:
         return {
             "web_search": {
@@ -186,17 +183,10 @@ def web_search_support_check_node(state: RAGState) -> Dict[str, Any]:
         }
 
     # ------------------------------------------------------------------
-    # LLM validation
+    # verdict helper — shared by both paths
     # ------------------------------------------------------------------
-    try:
-        result: WebSupportCheckOutput = chain.invoke({
-            "question": user_input,
-            "context": context or "(no context available)",
-            "answer": answer,
-        })
-
-        if result.support_status == "yes":
-            # ✅ Supported — bubble up to top-level fields for Django / Hybrid
+    def _apply_verdict(support_status: str) -> Dict[str, Any]:
+        if support_status == "yes":
             return {
                 "web_search": {
                     **web_search_state,
@@ -206,9 +196,8 @@ def web_search_support_check_node(state: RAGState) -> Dict[str, Any]:
                 "final_answer": answer,
                 "answer_status": "found",
             }
-        elif result.support_status == "no_support":
-            # ❌ No support in context — do not retry, pass to no_answer_found immediately
-            print(f"[web_search_support_check] No support in context. Skipping retries.")
+        elif support_status == "no_support":
+            print("[web_search_support_check] No support in context. Skipping retries.")
             return {
                 "web_search": {
                     **web_search_state,
@@ -217,27 +206,72 @@ def web_search_support_check_node(state: RAGState) -> Dict[str, Any]:
                 },
                 "answer_status": "not_found",
             }
-        else:
-            # ❌ Hallucination — increment retry; graph will loop back to response
+        else:  # hallucination
             new_retry = retry_count + 1
-            print(
-                f"[web_search_support_check] Hallucination detected "
-                f"(retry {new_retry}/{MAX_RETRIES}). Reason: {result.reason}"
-            )
+            print(f"[web_search_support_check] Hallucination detected (retry {new_retry}/{MAX_RETRIES}).")
             return {
                 "web_search": {
                     **web_search_state,
                     "retry_count": new_retry,
-                    # Clear the bad answer so the response node generates a fresh one
                     "final_answer": "",
                 },
                 "answer_status": "not_found",
             }
 
+    # ------------------------------------------------------------------
+    # JEV PATH — USE_JEV=true
+    # ------------------------------------------------------------------
+    if is_jev_enabled():
+        print("[web_search_support_check] Using Jev Choice for verdict")
+        try:
+            jev_state = (
+                f"{WEB_SEARCH_SUPPORT_CHECK_SYSTEM_PROMPT}\n\n"
+                f"Question: {user_input}\n\n"
+                f"Web Context:\n{context or '(no context available)'}\n\n"
+                f"Generated Answer:\n{answer}"
+            )
+            result = jev_choice(
+                state=jev_state,
+                question="Based on the rules above, what is the support status of this answer?",
+                criteria={
+                    "yes": (
+                        "The answer's facts, dates, or names are present in the web-search context "
+                        "and the answer is factually accurate."
+                    ),
+                    "no_support": (
+                        "The web-search context contains NO relevant information to answer the question."
+                    ),
+                    "hallucination": (
+                        "The context contains relevant information but the generated answer "
+                        "is incorrect or contains made-up information."
+                    ),
+                },
+            )
+            verdict = result["choice"].strip().lower()
+            print(f"[web_search_support_check][jev] verdict={verdict} confidence={result['confidence']:.2f}")
+            return _apply_verdict(verdict)
+
+        except Exception as e:
+            print(f"[web_search_support_check][jev] Error ({e}) — falling back to LLM")
+
+    # ------------------------------------------------------------------
+    # LLM PATH — USE_JEV=false (or Jev failed)
+    # ------------------------------------------------------------------
+    print("[web_search_support_check] Using LLM for verdict")
+    llm = get_llm()
+    chain = _SUPPORT_CHECK_PROMPT | llm.with_structured_output(WebSupportCheckOutput)
+
+    try:
+        result: WebSupportCheckOutput = chain.invoke({
+            "question": user_input,
+            "context": context or "(no context available)",
+            "answer": answer,
+        })
+        return _apply_verdict(result.support_status)
+
     except Exception as e:
         print(f"[web_search_support_check] LLM validation error: {e}")
         new_retry = retry_count + 1
-
         if new_retry >= MAX_RETRIES:
             return {
                 "web_search": {
@@ -251,12 +285,11 @@ def web_search_support_check_node(state: RAGState) -> Dict[str, Any]:
                 },
                 "answer_status": "not_found",
             }
-
         return {
             "web_search": {
                 **web_search_state,
                 "retry_count": new_retry,
-                "final_answer": "",  # trigger fresh response on retry
+                "final_answer": "",
             },
             "answer_status": "not_found",
         }

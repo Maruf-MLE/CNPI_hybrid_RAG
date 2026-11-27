@@ -42,6 +42,7 @@ if str(project_root) not in sys.path:
 
 from state import RAGState, SubQueryAnswer, MAX_RETRIES
 from utils.llm_utils import get_llm
+from utils.jev_client import is_jev_enabled, jev_choice
 from langchain_core.prompts import ChatPromptTemplate
 
 
@@ -214,10 +215,10 @@ def merge_support_check_node(state: RAGState) -> Dict[str, Any]:
 
     Input  : state.final_answer, state.hybrid.sub_query_ans, state.user_input
     Output : state.answer_status, hybrid.merge_retries
-    """
-    llm = get_llm()
-    chain = _MERGE_SUPPORT_PROMPT | llm.with_structured_output(MergeSupportCheckOutput)
 
+    USE_JEV=true  → TypeSafe Jev Choice API
+    USE_JEV=false → Gemini LLM with structured output (default)
+    """
     hybrid_state = state.get("hybrid", {})
     merged_answer: str = state.get("final_answer", "").strip()
     user_input: str = state.get("user_input", "")
@@ -241,35 +242,82 @@ def merge_support_check_node(state: RAGState) -> Dict[str, Any]:
 
     evidence_text = _build_evidence_text(sub_answers)
 
+    # ------------------------------------------------------------------
+    # verdict helper — shared by both paths
+    # ------------------------------------------------------------------
+    MERGE_SYSTEM_PROMPT = CORE_INSTRUCTIONS + "\n\n" + PROJECT_CONFIGURATION + "\n\n" + EXAMPLES_REFERENCE
+
+    def _apply_verdict(support_status: str) -> Dict[str, Any]:
+        if support_status == "yes":
+            print(f"[merge_support_check] Supported.")
+            return {
+                "answer_status": "found",
+                "hybrid": {**hybrid_state, "merge_retries": merge_retries},
+            }
+        elif support_status == "no_support":
+            print(f"[merge_support_check] No support in evidence. Skipping retries.")
+            return {
+                "answer_status": "not_found",
+                "hybrid": {**hybrid_state, "merge_retries": MAX_RETRIES},
+            }
+        else:  # hallucination
+            new_retries = merge_retries + 1
+            print(f"[merge_support_check] Hallucination (retry {new_retries}/{MAX_RETRIES}).")
+            return {
+                "answer_status": "not_found",
+                "hybrid": {**hybrid_state, "merge_retries": new_retries},
+            }
+
+    # ------------------------------------------------------------------
+    # JEV PATH — USE_JEV=true
+    # ------------------------------------------------------------------
+    if is_jev_enabled():
+        print("[merge_support_check] Using Jev Choice for verdict")
+        try:
+            jev_state = (
+                f"{MERGE_SYSTEM_PROMPT}\n\n"
+                f"Original Question:\n{user_input}\n\n"
+                f"Source Evidence:\n{evidence_text or '(no evidence provided)'}\n\n"
+                f"Merged Answer:\n{merged_answer}"
+            )
+            result = jev_choice(
+                state=jev_state,
+                question="Based on the rules above, what is the support status of the merged answer?",
+                criteria={
+                    "yes": (
+                        "Every factual claim in the merged answer is verifiable from the provided evidence. "
+                        "No unsupported or contradictory claims."
+                    ),
+                    "no_support": (
+                        "The evidence COMPLETELY lacks information needed to answer the original question."
+                    ),
+                    "hallucination": (
+                        "The merged answer introduces new claims not supported by the evidence "
+                        "or contradicts the provided evidence."
+                    ),
+                },
+            )
+            verdict = result["choice"].strip().lower()
+            print(f"[merge_support_check][jev] verdict={verdict} confidence={result['confidence']:.2f}")
+            return _apply_verdict(verdict)
+
+        except Exception as e:
+            print(f"[merge_support_check][jev] Error ({e}) — falling back to LLM")
+
+    # ------------------------------------------------------------------
+    # LLM PATH — USE_JEV=false (or Jev failed)
+    # ------------------------------------------------------------------
+    print("[merge_support_check] Using LLM for verdict")
+    llm = get_llm()
+    chain = _MERGE_SUPPORT_PROMPT | llm.with_structured_output(MergeSupportCheckOutput)
+
     try:
         result: MergeSupportCheckOutput = chain.invoke({
             "question": user_input,
             "evidence": evidence_text or "(no evidence provided)",
             "merged_answer": merged_answer,
         })
-
-        if result.support_status == "yes":
-            print(f"[merge_support_check] ✅ Supported. Reason: {result.reason}")
-            return {
-                "answer_status": "found",
-                "hybrid": {**hybrid_state, "merge_retries": merge_retries},
-            }
-        elif result.support_status == "no_support":
-            print(f"[merge_support_check] No support in evidence. Skipping retries.")
-            return {
-                "answer_status": "not_found",
-                "hybrid": {**hybrid_state, "merge_retries": MAX_RETRIES},
-            }
-        else:
-            new_retries = merge_retries + 1
-            print(
-                f"[merge_support_check] ❌ Hallucination (retry {new_retries}/{MAX_RETRIES}). "
-                f"Reason: {result.reason}"
-            )
-            return {
-                "answer_status": "not_found",
-                "hybrid": {**hybrid_state, "merge_retries": new_retries},
-            }
+        return _apply_verdict(result.support_status)
 
     except Exception as e:
         print(f"[merge_support_check] LLM error: {e}")
